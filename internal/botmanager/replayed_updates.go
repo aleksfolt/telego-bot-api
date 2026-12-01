@@ -126,8 +126,9 @@ func (b *BotInstance) rememberDeliveredUpdate(botID int64, u tg.UpdateClass) {
 	}
 }
 
-// acceptReplayedUpdate decides whether an update replayed by updates.getDifference is
-// delivered: only one that was not delivered before and is recent enough to know that.
+// acceptReplayedUpdate decides whether an update replayed by updates.getDifference should
+// be processed: only one that was not persisted before and is recent enough to know that.
+// Recording it as seen happens only after the update is durably stored in the Redis stream.
 // Business connection updates are decided after conversion, by businessConnectionChanged.
 func (b *BotInstance) acceptReplayedUpdate(botID int64, u tg.UpdateClass) bool {
 	if _, ok := u.(*tg.UpdateBotBusinessConnect); ok {
@@ -140,8 +141,8 @@ func (b *BotInstance) acceptReplayedUpdate(botID int64, u tg.UpdateClass) bool {
 		return false
 	}
 
-	var knowable, first bool
-	err := b.retryRedis("mark replayed update", func(ctx context.Context) error {
+	var knowable, seen bool
+	err := b.retryRedis("check replayed update", func(ctx context.Context) error {
 		since, err := b.redisStore.UpdatesSeenSince(ctx)
 		if err != nil {
 			return err
@@ -149,7 +150,7 @@ func (b *BotInstance) acceptReplayedUpdate(botID int64, u tg.UpdateClass) bool {
 		if knowable = replayedUpdateKnowable(date, since, time.Now()); !knowable {
 			return nil
 		}
-		first, err = b.redisStore.MarkUpdateSeen(ctx, botID, identity, replayedUpdateWindow)
+		seen, err = b.redisStore.IsUpdateSeen(ctx, botID, identity)
 		return err
 	})
 	if err != nil {
@@ -161,14 +162,39 @@ func (b *BotInstance) acceptReplayedUpdate(botID int64, u tg.UpdateClass) bool {
 		metrics.DefaultRegistry.IncReplayedUpdates(replayStale)
 		return false
 	}
-	if !first {
+	if seen {
 		metrics.DefaultRegistry.IncReplayedUpdates(replayDuplicate)
 		return false
+	}
+	return true
+}
+
+// confirmDeliveredUpdate records a business update as persisted in the Redis stream so
+// future updates.getDifference replays recognize it as already delivered.
+func (b *BotInstance) confirmDeliveredUpdate(botID int64, u tg.UpdateClass, replayed bool) {
+	if !replayed {
+		b.rememberDeliveredUpdate(botID, u)
+		return
+	}
+	if _, ok := u.(*tg.UpdateBotBusinessConnect); ok {
+		return
+	}
+	identity, _, ok := businessUpdateIdentity(u)
+	if !ok || b.redisStore == nil {
+		return
+	}
+	err := b.retryRedis("mark replayed update", func(ctx context.Context) error {
+		_, err := b.redisStore.MarkUpdateSeen(ctx, botID, identity, replayedUpdateWindow)
+		return err
+	})
+	if err != nil {
+		b.logger.Warn("Failed to remember a recovered business update; its next replay may be delivered twice",
+			zap.String("type", replayedUpdateKind(u)), zap.Error(err))
+		return
 	}
 	metrics.DefaultRegistry.IncReplayedUpdates(replayRecovered)
 	b.logger.Info("Recovered a business update missed on the live connection",
 		append([]zap.Field{zap.String("type", replayedUpdateKind(u))}, replayedUpdateFields(u)...)...)
-	return true
 }
 
 // replayedUpdateKnowable reports whether the memory of delivered updates covers the

@@ -281,6 +281,29 @@ func (q *updateIntake) pop() ([]intakeItem, int) {
 	return items, dropped
 }
 
+// prepend puts unprocessed items back at the head of the queue so they keep their order
+// across transient gap-manager restarts.
+func (q *updateIntake) prepend(items []intakeItem) {
+	if len(items) == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	available := intakeMaxItems - len(q.items)
+	if available <= 0 {
+		q.dropped += len(items)
+		return
+	}
+	if len(items) > available {
+		q.dropped += len(items) - available
+		items = items[:available]
+	}
+	combined := make([]intakeItem, 0, len(items)+len(q.items))
+	combined = append(combined, items...)
+	combined = append(combined, q.items...)
+	q.items = combined
+}
+
 func (q *updateIntake) setBusy(busy bool) {
 	q.mu.Lock()
 	q.busy = busy
@@ -308,6 +331,7 @@ func (q *updateIntake) waitChan() <-chan struct{} {
 // runIntake feeds the gap manager from the intake until ctx is done.
 func (b *BotInstance) runIntake(ctx context.Context) {
 	wake := b.intake.waitChan()
+	stoppedLogged := false
 	for {
 		items, dropped := b.intake.pop()
 		if len(items) > 0 {
@@ -317,7 +341,8 @@ func (b *BotInstance) runIntake(ctx context.Context) {
 			b.logger.Error("Update intake overflowed while the gap manager was stuck; dropped updates",
 				zap.Int("dropped", dropped))
 		}
-		for _, item := range items {
+		paused := false
+		for i, item := range items {
 			b.intake.setBusy(true)
 			var err error
 			if item.affected != nil {
@@ -329,11 +354,27 @@ func (b *BotInstance) runIntake(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, updates.ErrStopped) {
+				b.intake.prepend(items[i:])
+				if !stoppedLogged {
+					stoppedLogged = true
+					b.logger.Debug("Gap manager stopped, keeping queued updates until restart",
+						zap.Int("queued", len(items)-i))
+				}
+				paused = true
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+				break
+			}
+			stoppedLogged = false
 			if err != nil {
 				b.logger.Warn("Gap manager rejected updates", zap.Error(err))
 			}
 		}
-		if len(items) > 0 {
+		if paused || len(items) > 0 {
 			continue
 		}
 		select {

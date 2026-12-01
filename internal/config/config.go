@@ -26,7 +26,8 @@ type Config struct {
 	LogSampleFirst      int
 	LogSampleThereafter int
 	MTProtoDebug        bool
-	// TraceBots lists bots whose MTProto lifecycle and service messages are logged at info level.
+	// TraceBots lists bots traced in full at info level: Bot API requests with parameters and
+	// responses, MTProto requests and updates, /file/ downloads and the MTProto connection lifecycle.
 	TraceBots        []int64
 	PprofAddr        string
 	WarmupAll        bool
@@ -157,7 +158,7 @@ func Load() *Config {
 	flag.IntVar(&cfg.LogSampleFirst, "log-sample-first", cfg.LogSampleFirst, "Per-event log lines (updates, webhook deliveries, API requests) written in full per bot per second")
 	flag.IntVar(&cfg.LogSampleThereafter, "log-sample-thereafter", cfg.LogSampleThereafter, "After log-sample-first, write every Nth per-event line of a bot (<= 1 disables sampling)")
 	flag.BoolVar(&cfg.MTProtoDebug, "mtproto-debug", cfg.MTProtoDebug, "Enable verbose wire-level MTProto transport debug dumps (default: false)")
-	flag.StringVar(&traceBotsFlag, "trace-bots", "", "Comma-separated bot IDs whose MTProto connection lifecycle, ping/pong and bad_msg notifications are logged at info level")
+	flag.StringVar(&traceBotsFlag, "trace-bots", "", "Comma-separated bot IDs traced in full at info level: every Bot API request with parameters and response, every MTProto request and update, /file/ downloads, the MTProto connection lifecycle (user content is masked)")
 	flag.StringVar(&cfg.StallDumpDir, "stall-dump-dir", cfg.StallDumpDir, "Directory for automatic goroutine dumps on stalls (empty disables)")
 	flag.StringVar(&cfg.PprofAddr, "pprof-addr", cfg.PprofAddr, "Optional address for pprof HTTP server (e.g. 127.0.0.1:6060)")
 	flag.BoolVar(&cfg.WarmupAll, "warmup-all", cfg.WarmupAll, "Warm up all registered bots in background (default: false, lazy on-demand like official telegram-bot-api)")

@@ -279,6 +279,7 @@ export TELEGO_LOG_FORMAT="console"
 | `--log-sample-first` | `TELEGO_LOG_SAMPLE_FIRST` | `5` | Сколько построчных логов (updates, доставки webhook, успешные API-запросы) бота за секунду пишется полностью |
 | `--log-sample-thereafter` | `TELEGO_LOG_SAMPLE_THEREAFTER` | `100` | Дальше пишется каждая N-я такая строка бота; `1` отключает сэмплирование |
 | `--mtproto-debug` | `TELEGO_MTPROTO_DEBUG` | `false` | Подробный дамп кадров MTProto wire transport |
+| `--trace-bots` | `TELEGO_TRACE_BOTS` / `TRACE_BOTS` | `""` | ID ботов через запятую для полного трейса на уровне `info`, без сэмплирования: Bot API запросы с параметрами и ответами, MTProto-запросы и updates, скачивания `/file/`, жизненный цикл MTProto-соединения. См. «Полный трейс бота» |
 | `--outbound-ips` | `TELEGO_OUTBOUND_IPS` | `""` | Список локальных исходящих IP через запятую |
 
 ---
@@ -366,6 +367,41 @@ USER_ID=123456789
 sudo journalctl -u telego-bot-api --since "24 hours ago" -o cat --no-pager |
   jq -Rrc --argjson id "$USER_ID" 'fromjson? | select(.user_id == $id or .chat_id == $id)'
 ```
+
+### Полный трейс бота (`--trace-bots`)
+
+Нужен, чтобы понять, чем поведение telego отличается от официального `telegram-bot-api` на одном и том же сценарии (у официального сервера то же самое пишет `--verbosity=3`). Включается только для перечисленных ботов:
+
+```bash
+./telego-server ... --trace-bots=8000000000,8000000001 --log-format=json
+```
+
+| Строка лога | Что в ней |
+|---|---|
+| `Trace: Bot API request` | Каждый HTTP-запрос бота: `method`, `params`, `response` (тело ответа, в том числе `description` ошибки), `status`, `latency`. Для `getFile` ещё `file_type`, `file_dc`, `file_reference_bytes`. Пустые раунды `getUpdates` не пишутся |
+| `Trace: file download` | Успешное скачивание `/file/`: `bytes`, `latency`, данные `file_id`. Ошибка скачивания пишется для всех ботов как `DownloadFile failed` с `bot_id`, данными `file_id` и ошибкой MTProto |
+| `Trace: MTProto request` / `Trace: MTProto request failed` | Каждый запрос бота к Telegram: `rpc` (`upload.getFile`, `messages.sendMedia`, `business:…`), `latency`, ошибка (`FILE_REFERENCE_EXPIRED`, `FILE_ID_INVALID`, …). Для `upload.getFile` — `location`, `offset`, `limit` |
+| `Trace: MTProto update` | Каждый update от Telegram (`mtproto_update`) и что с ним стало (`outcome`: `converted: business_message`, `dropped: no Bot API update for it`, `dropped: conversion failed`, …). Для сообщений `message` и `reply_to_message` показывают сырое медиа: `ttl=view_once`/`ttl=10s`, есть ли фото (`photo_id=… dc=…`, `photo=empty`, `photo=missing`), `noforwards` |
+| `Trace: Bot API update` | Update, переданный боту: `update_id`, `type`, `update` (JSON) |
+
+Текст сообщений, подписи, имена, username, телефоны и callback data заменяются на `<text len=N>`; id, `file_id` и флаги остаются.
+
+Одноразовые (self-destruct) медиа:
+
+- Официальный сервер **не присылает** одноразовое сообщение как update; бот видит его только как `reply_to_message`, когда владелец бизнес-аккаунта отвечает на него до просмотра. telego присылает и само сообщение (`business_message` с `has_protected_content`, `ttl_seconds`, `is_view_once`).
+- После просмотра или истечения таймера Telegram отдаёт медиа без фото: в трейсе `reply_to_message … ttl=view_once photo=missing` (или `photo=empty`), в Bot API у `reply_to_message` нет `photo`.
+- Официальный `getFile` сам скачивает файл и сразу возвращает ошибку (`wrong file_id or the file is temporarily unavailable`). telego в `getFile` только разбирает `file_id`, а скачивает при запросе `/file/`: ошибка Telegram видна в `DownloadFile failed` и в ответе `404 File not found: …`.
+
+Разбор жалобы «ответил на одноразовое фото — бот ничего не прислал»:
+
+```bash
+BOT_ID=8000000000
+sudo journalctl -u telego-bot-api --since "1 hour ago" -o cat --no-pager |
+  jq -Rrc --argjson id "$BOT_ID" 'fromjson? | select(.bot_id == $id and (.msg | startswith("Trace") or . == "DownloadFile failed"))
+    | {ts, msg, method, rpc, mtproto_update, outcome, reply_to_message, status, response, error}'
+```
+
+Цепочка в норме: `Trace: MTProto update` с `reply_to_message … ttl=view_once photo_id=…` → `Trace: Bot API update` → `Trace: Bot API request` `getfile` → `Trace: MTProto request` `upload.getFile` → `Trace: file download` → `Trace: Bot API request` `sendphoto`.
 
 ### Зависшие MTProto-соединения
 

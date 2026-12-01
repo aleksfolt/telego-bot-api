@@ -327,11 +327,21 @@ func (r *RedisStore) NextUpdateID(ctx context.Context, botID int64) (int, error)
 	return int(n), nil
 }
 
+func seenKey(botID int64, identity string) string {
+	return fmt.Sprintf("telego:seen:%d:%s", botID, identity)
+}
+
 // MarkUpdateSeen remembers the identity of an update for ttl and reports whether it was
 // seen for the first time. Updates replayed by updates.getDifference are delivered only
 // when this returns true.
 func (r *RedisStore) MarkUpdateSeen(ctx context.Context, botID int64, identity string, ttl time.Duration) (bool, error) {
-	return r.client.SetNX(ctx, fmt.Sprintf("telego:seen:%d:%s", botID, identity), 1, ttl).Result()
+	return r.client.SetNX(ctx, seenKey(botID, identity), 1, ttl).Result()
+}
+
+// IsUpdateSeen reports whether the identity of an update was already persisted.
+func (r *RedisStore) IsUpdateSeen(ctx context.Context, botID int64, identity string) (bool, error) {
+	n, err := r.client.Exists(ctx, seenKey(botID, identity)).Result()
+	return n > 0, err
 }
 
 // UpdatesSeenSince returns the moment this Redis started to remember delivered updates

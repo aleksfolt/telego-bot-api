@@ -233,6 +233,9 @@ func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
 			zap.Duration("latency", latency),
 			zap.String("client_ip", ctx.RemoteIP().String()),
 		}
+		if botmanager.TraceEnabled(botID) {
+			s.traceRequest(ctx, botID, method, latency)
+		}
 		if status >= 400 {
 			s.logger.Warn("API Request", fields...)
 		} else if ok, skipped := logging.Sample(logging.EventAPIRequest, botID); ok {
@@ -1565,8 +1568,19 @@ func (s *Server) handleDownloadFile(ctx *fasthttp.RequestCtx) {
 	c, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 
-	if err := bot.DownloadFile(c, fileID, ctx); err != nil {
-		s.logger.Error("DownloadFile failed", zap.Error(err))
+	start := time.Now()
+	written := &countingWriter{w: ctx}
+	err = bot.DownloadFile(c, fileID, written)
+	fields := append([]zap.Field{
+		zap.Int64("bot_id", bot.BotID()),
+		zap.Int64("bytes", written.n),
+		zap.Duration("latency", time.Since(start)),
+	}, botmanager.FileIDFields(fileID)...)
+	if err == nil && botmanager.TraceEnabled(bot.BotID()) {
+		s.logger.Info("Trace: file download", fields...)
+	}
+	if err != nil {
+		s.logger.Error("DownloadFile failed", append(fields, zap.Error(err))...)
 		switch {
 		case errors.Is(err, botmanager.ErrTooManyDownloads):
 			s.respondError(ctx, 429, "Too Many Requests: "+err.Error())

@@ -195,3 +195,57 @@ func TestReplayedBusinessConnectionIsDeliveredOnlyWhenChanged(t *testing.T) {
 	require.True(t, updates[2].BusinessConnection.IsEnabled)
 	require.Equal(t, int64(99), updates[3].BusinessMessage.MessageID)
 }
+
+func TestAcceptReplayedUpdateMarksSeenOnlyAfterConfirm(t *testing.T) {
+	b := replayTestBot(t, 816, time.Now().Add(-72*time.Hour))
+	ctx := context.Background()
+	conn := fmt.Sprintf("business-test-%d", time.Now().UnixNano())
+	now := int(time.Now().Unix())
+	msg := &tg.Message{ID: 55, PeerID: &tg.PeerUser{UserID: 123}, FromID: &tg.PeerUser{UserID: 456}, Message: "hi", Date: now}
+	replayed := &tg.UpdateBotNewBusinessMessage{ConnectionID: conn, Message: msg}
+	identity, _, ok := businessUpdateIdentity(replayed)
+	require.True(t, ok)
+
+	// Checking a replay must not mark it seen before it is persisted to the stream.
+	require.True(t, b.acceptReplayedUpdate(b.botID, replayed))
+	seen, err := b.redisStore.IsUpdateSeen(ctx, b.botID, identity)
+	require.NoError(t, err)
+	require.False(t, seen)
+
+	// Confirming persistence marks it seen and suppresses subsequent replays.
+	b.confirmDeliveredUpdate(b.botID, replayed, true)
+	seen, err = b.redisStore.IsUpdateSeen(ctx, b.botID, identity)
+	require.NoError(t, err)
+	require.True(t, seen)
+	require.False(t, b.acceptReplayedUpdate(b.botID, replayed))
+
+	// Duplicate replays in a single batch must still be delivered only once.
+	b.processUpdates(&tg.Updates{Updates: []tg.UpdateClass{
+		&tg.UpdateBotNewBusinessMessage{ConnectionID: conn, Message: &tg.Message{
+			ID: 56, PeerID: &tg.PeerUser{UserID: 123}, FromID: &tg.PeerUser{UserID: 456}, Message: "dup", Date: now}},
+		&tg.UpdateBotNewBusinessMessage{ConnectionID: conn, Message: &tg.Message{
+			ID: 56, PeerID: &tg.PeerUser{UserID: 123}, FromID: &tg.PeerUser{UserID: 456}, Message: "dup", Date: now}},
+	}})
+	updates, err := b.GetUpdates(ctx, 0, 100, 0, nil)
+	require.NoError(t, err)
+	require.Len(t, updates, 1)
+	require.Equal(t, int64(56), updates[0].BusinessMessage.MessageID)
+}
+
+func TestUpdateIntakePrependPreservesOrder(t *testing.T) {
+	var q updateIntake
+	require.True(t, q.push(intakeItem{affected: &affectedPts{pts: 3}}))
+	require.True(t, q.push(intakeItem{affected: &affectedPts{pts: 4}}))
+
+	q.prepend([]intakeItem{
+		{affected: &affectedPts{pts: 1}},
+		{affected: &affectedPts{pts: 2}},
+	})
+
+	items, dropped := q.pop()
+	require.Zero(t, dropped)
+	require.Len(t, items, 4)
+	for i, want := range []int{1, 2, 3, 4} {
+		require.Equal(t, want, items[i].affected.pts)
+	}
+}

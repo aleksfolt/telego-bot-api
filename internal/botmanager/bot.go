@@ -176,7 +176,8 @@ func NewBotInstance(
 		UpdateHandler:  intakeHandler{bot: bot},
 		Logger:         logzap.New(logging.MTProtoLogger(logger.With(zap.Int64("bot_id", botID)), mtprotoDebug)),
 		Middlewares: []telegram.Middleware{syncDeadlineMiddleware{bot: bot}, stallMiddleware{bot: bot},
-			retryMiddleware{logger: logger}, businessErrorMiddleware{}, gapUpdatesMiddleware{bot: bot}},
+			retryMiddleware{logger: logger}, businessErrorMiddleware{}, gapUpdatesMiddleware{bot: bot},
+			rpcTraceMiddleware{bot: bot}},
 	}
 
 	if wireTraceEnabled(botID) {
@@ -540,9 +541,16 @@ func (b *BotInstance) processUpdates(u tg.UpdatesClass) {
 	botID := b.botID
 	b.mu.RUnlock()
 
+	type pendingBotUpdate struct {
+		raw      tg.UpdateClass
+		upd      *converter.Update
+		replayed bool
+		dcID     int
+	}
+
 	var entities *converter.EntityContext
 	var updatesList []tg.UpdateClass
-	var extraUpdates []*converter.Update
+	var pending []pendingBotUpdate
 
 	switch upds := u.(type) {
 	case *tg.Updates:
@@ -561,11 +569,11 @@ func (b *BotInstance) processUpdates(u tg.UpdatesClass) {
 		// Short updates reach this point only before the gap manager starts; it converts
 		// them to regular updates afterwards.
 		if !upds.Out {
-			extraUpdates = append(extraUpdates, b.converter.ConvertShortMessage(0, upds))
+			pending = append(pending, pendingBotUpdate{upd: b.converter.ConvertShortMessage(0, upds)})
 		}
 	case *tg.UpdateShortChatMessage:
 		if !upds.Out {
-			extraUpdates = append(extraUpdates, b.converter.ConvertShortChatMessage(0, upds))
+			pending = append(pending, pendingBotUpdate{upd: b.converter.ConvertShortChatMessage(0, upds)})
 		}
 	default:
 		b.logger.Debug("Unhandled MTProto update type", zap.String("type", fmt.Sprintf("%T", u)))
@@ -576,44 +584,83 @@ func (b *BotInstance) processUpdates(u tg.UpdatesClass) {
 		return
 	}
 
+	traced := TraceEnabled(botID)
+	batchSeen := make(map[string]struct{})
 	for _, rawUpd := range updatesList {
 		replayed := replayedQtsUpdate(rawUpd)
-		if replayed && !b.acceptReplayedUpdate(botID, rawUpd) {
-			continue
+		identity, _, hasIdentity := businessUpdateIdentity(rawUpd)
+		if replayed {
+			if hasIdentity {
+				if _, seen := batchSeen[identity]; seen {
+					metrics.DefaultRegistry.IncReplayedUpdates(replayDuplicate)
+					if traced {
+						b.traceMTProtoUpdate(botID, rawUpd, "dropped: replayed, already delivered", nil)
+					}
+					continue
+				}
+			}
+			if !b.acceptReplayedUpdate(botID, rawUpd) {
+				if traced {
+					b.traceMTProtoUpdate(botID, rawUpd, "dropped: replayed, already delivered", nil)
+				}
+				continue
+			}
 		}
 		// Convert first: most MTProto updates (statuses, own outgoing messages) produce no
 		// Bot API update and must not spend an update_id round trip.
 		converted, err := b.converter.ConvertUpdate(0, rawUpd, entities)
 		if err != nil {
-			b.logger.Warn("Failed to convert update", zap.Error(err))
+			b.logger.Warn("Failed to convert update", zap.Int64("bot_id", botID),
+				zap.String("mtproto_update", rawUpd.TypeName()), zap.Error(err))
+			if traced {
+				b.traceMTProtoUpdate(botID, rawUpd, "dropped: conversion failed", err)
+			}
 			continue
 		}
+		if traced {
+			if converted == nil {
+				b.traceMTProtoUpdate(botID, rawUpd, "dropped: no Bot API update for it", nil)
+			} else {
+				b.traceMTProtoUpdate(botID, rawUpd, "converted: "+updateKind(converted), nil)
+			}
+		}
 		if converted != nil {
+			dcID := 0
 			if converted.BusinessConnection != nil {
 				if replayed && !b.businessConnectionChanged(converted.BusinessConnection) {
+					if traced {
+						b.traceBotAPIUpdate(botID, converted, nil, "dropped: replayed, connection unchanged")
+					}
 					continue
 				}
-				dcID := 0
 				if update, ok := rawUpd.(*tg.UpdateBotBusinessConnect); ok {
 					dcID = update.Connection.DCID
 				}
-				b.cacheBusinessConnection(context.Background(), converted.BusinessConnection, dcID)
 			}
-			if !replayed {
-				b.rememberDeliveredUpdate(botID, rawUpd)
+			if hasIdentity {
+				batchSeen[identity] = struct{}{}
 			}
-			extraUpdates = append(extraUpdates, converted)
+			pending = append(pending, pendingBotUpdate{
+				raw:      rawUpd,
+				upd:      converted,
+				replayed: replayed,
+				dcID:     dcID,
+			})
 		}
 	}
 
-	if len(extraUpdates) == 0 {
+	if len(pending) == 0 {
 		return
 	}
 
 	// Persist each update to Redis Stream and optionally enqueue webhook delivery.
 	persisted := 0
-	for _, upd := range extraUpdates {
+	for _, item := range pending {
+		upd := item.upd
 		if staleMessageUpdate(upd) {
+			if traced {
+				b.traceBotAPIUpdate(botID, upd, nil, "dropped: message older than a day")
+			}
 			continue
 		}
 		uid, err := b.nextUpdateID(botID)
@@ -634,7 +681,16 @@ func (b *BotInstance) processUpdates(u tg.UpdatesClass) {
 				zap.Int("update_id", upd.UpdateID), zap.String("type", updateKind(upd)))
 			continue
 		}
+		if upd.BusinessConnection != nil {
+			b.cacheBusinessConnection(context.Background(), upd.BusinessConnection, item.dcID)
+		}
+		if item.raw != nil {
+			b.confirmDeliveredUpdate(botID, item.raw, item.replayed)
+		}
 		persisted++
+		if traced {
+			b.traceBotAPIUpdate(botID, upd, payload, "queued")
+		}
 
 		if url != "" {
 			b.notifyWebhookDelivery()
@@ -642,7 +698,7 @@ func (b *BotInstance) processUpdates(u tg.UpdatesClass) {
 		b.logUpdateReceived(botID, upd, url != "")
 	}
 
-	metrics.DefaultRegistry.IncUpdatesReceived(len(extraUpdates))
+	metrics.DefaultRegistry.IncUpdatesReceived(len(pending))
 
 	if persisted > 0 {
 		b.broadcastNewUpdates()
@@ -3567,12 +3623,9 @@ func (b *BotInstance) SendAnimation(ctx context.Context, req *converter.SendAnim
 func (b *BotInstance) GetFile(ctx context.Context, fileIDStr string) (*converter.File, error) {
 	fid, err := fileid.DecodeFileID(fileIDStr)
 	if err != nil {
-		return &converter.File{
-			FileID:       fileIDStr,
-			FileUniqueID: "unique_" + fileIDStr[:min(10, len(fileIDStr))],
-			FileSize:     0,
-			FilePath:     "files/" + fileIDStr,
-		}, nil
+		// Like the official server: a file_id that cannot be decoded is an error here, not a
+		// file_path whose download fails later with 404.
+		return nil, fmt.Errorf("invalid file_id")
 	}
 
 	return &converter.File{
