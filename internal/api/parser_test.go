@@ -114,3 +114,37 @@ func TestBindRequestThumbnailAlias(t *testing.T) {
 	assert.Equal(t, "attach://doc1", req.Document)
 	assert.Equal(t, "attach://thumb1", req.Thumbnail)
 }
+
+func TestBindSetMySettingsTellsAbsentFromFalse(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod("POST")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.SetBodyString(`{"can_connect_to_business": true, "can_join_groups": false, "callback_query_mode": "auto"}`)
+
+	var req converter.SetMySettingsRequest
+	assert.NoError(t, bindRequest(ctx, &req))
+	if assert.NotNil(t, req.CanConnectToBusiness) {
+		assert.True(t, *req.CanConnectToBusiness)
+	}
+	if assert.NotNil(t, req.CanJoinGroups) {
+		assert.False(t, *req.CanJoinGroups)
+	}
+	if assert.NotNil(t, req.CallbackQueryMode) {
+		assert.Equal(t, "auto", *req.CallbackQueryMode)
+	}
+	assert.Nil(t, req.CanReadAllGroupMessages)
+
+	form := &fasthttp.RequestCtx{}
+	form.Request.Header.SetMethod("POST")
+	form.Request.Header.SetContentType("application/x-www-form-urlencoded")
+	form.Request.SetBodyString("can_connect_to_business=false&inline_feedback_share_denominator=10")
+
+	var formReq converter.SetMySettingsRequest
+	assert.NoError(t, bindRequest(form, &formReq))
+	if assert.NotNil(t, formReq.CanConnectToBusiness) {
+		assert.False(t, *formReq.CanConnectToBusiness)
+	}
+	if assert.NotNil(t, formReq.InlineFeedbackShareDenominator) {
+		assert.Equal(t, 10, *formReq.InlineFeedbackShareDenominator)
+	}
+}

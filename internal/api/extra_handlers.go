@@ -867,6 +867,23 @@ func (s *Server) handleSetMyShortDescription(ctx *fasthttp.RequestCtx, bot *botm
 	s.respondOK(ctx, ok)
 }
 
+func (s *Server) handleSetMySettings(ctx *fasthttp.RequestCtx, bot *botmanager.BotInstance) {
+	var req converter.SetMySettingsRequest
+	if err := bindRequest(ctx, &req); err != nil {
+		s.respondError(ctx, 400, "Bad Request: "+err.Error())
+		return
+	}
+	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ok, err := bot.SetMySettings(c, &req)
+	if err != nil {
+		s.respondError(ctx, 400, "Bad Request: "+err.Error())
+		return
+	}
+	s.respondOK(ctx, ok)
+}
+
 func (s *Server) handleGetMyShortDescription(ctx *fasthttp.RequestCtx, bot *botmanager.BotInstance) {
 	var req converter.GetMyShortDescriptionRequest
 	if err := bindRequest(ctx, &req); err != nil {

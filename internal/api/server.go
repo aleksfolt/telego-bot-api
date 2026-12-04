@@ -434,6 +434,8 @@ func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
 		s.handleSetMyShortDescription(ctx, bot)
 	case "getmyshortdescription":
 		s.handleGetMyShortDescription(ctx, bot)
+	case "setmysettings":
+		s.handleSetMySettings(ctx, bot)
 	case "setmyprofilephoto":
 		s.handleSetMyProfilePhoto(ctx, bot)
 	case "removemyprofilephoto":

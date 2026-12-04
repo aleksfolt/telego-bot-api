@@ -383,40 +383,11 @@ func (b *BotInstance) Start(ctx context.Context) error {
 				}
 
 				if user != nil {
-					canConnectBusiness := user.GetBotBusiness() || os.Getenv("TELEGO_FORCE_BUSINESS_MODE") == "true"
-					canManageBots := user.GetBotCanManageBots()
-					b.mu.Lock()
-					b.botID = user.ID
-					b.self = &converter.User{
-						ID:                         user.ID,
-						IsBot:                      true,
-						FirstName:                  user.FirstName,
-						LastName:                   user.LastName,
-						Username:                   user.Username,
-						CanJoinGroups:              !user.GetBotNochats(),
-						CanReadAllGroupMessages:    user.GetBotChatHistory(),
-						SupportsInlineQueries:      user.GetBotInlineGeo() || user.BotInlinePlaceholder != "",
-						SupportsGuestQueries:       user.GetBotGuestchat(),
-						CanConnectToBusiness:       converter.BoolPtr(canConnectBusiness),
-						HasMainWebApp:              user.GetBotHasMainApp() || user.GetBotAttachMenu(),
-						HasTopicsEnabled:           user.GetBotForumView(),
-						AllowsUsersToCreateTopics:  user.GetBotForumCanManageTopics(),
-						CanManageBots:              converter.BoolPtr(canManageBots),
-						SupportsJoinRequestQueries: user.GetBotGuard(),
-					}
-					b.lastSelfRefresh = time.Now()
-					b.converter.SetSelfUserID(user.ID)
-					b.mu.Unlock()
-
-					// Cache profile in Redis
-					if data, err := json.Marshal(b.self); err == nil {
-						_ = b.redisStore.SaveBotProfile(context.Background(), b.token, data)
-					}
-
+					self := b.storeSelf(user)
 					b.logger.Info("Bot connected and authorized",
 						zap.String("username", user.Username),
 						zap.Int64("id", user.ID),
-						zap.Bool("can_connect_to_business", canConnectBusiness),
+						zap.Bool("can_connect_to_business", *self.CanConnectToBusiness),
 					)
 				}
 
@@ -1148,44 +1119,56 @@ func (b *BotInstance) RefreshMe(ctx context.Context) *converter.User {
 		users, err := b.raw().UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}})
 		if err == nil && len(users) > 0 {
 			if u, ok := users[0].AsNotEmpty(); ok {
-				canConnectBusiness := u.GetBotBusiness() || os.Getenv("TELEGO_FORCE_BUSINESS_MODE") == "true"
-				canManageBots := u.GetBotCanManageBots()
-				b.mu.Lock()
-				b.lastSelfRefresh = time.Now()
-				b.botID = u.ID
-				b.self = &converter.User{
-					ID:                         u.ID,
-					IsBot:                      true,
-					FirstName:                  u.FirstName,
-					LastName:                   u.LastName,
-					Username:                   u.Username,
-					CanJoinGroups:              !u.GetBotNochats(),
-					CanReadAllGroupMessages:    u.GetBotChatHistory(),
-					SupportsInlineQueries:      u.GetBotInlineGeo() || u.BotInlinePlaceholder != "",
-					SupportsGuestQueries:       u.GetBotGuestchat(),
-					CanConnectToBusiness:       converter.BoolPtr(canConnectBusiness),
-					HasMainWebApp:              u.GetBotHasMainApp() || u.GetBotAttachMenu(),
-					HasTopicsEnabled:           u.GetBotForumView(),
-					AllowsUsersToCreateTopics:  u.GetBotForumCanManageTopics(),
-					CanManageBots:              converter.BoolPtr(canManageBots),
-					SupportsJoinRequestQueries: u.GetBotGuard(),
-				}
-				b.converter.SetSelfUserID(u.ID)
-				b.mu.Unlock()
-
-				// Cache profile in Redis
-				if data, err := json.Marshal(b.self); err == nil {
-					_ = b.redisStore.SaveBotProfile(context.Background(), b.token, data)
-				}
-
+				self := b.storeSelf(u)
 				b.logger.Info("Refreshed bot profile",
 					zap.String("username", u.Username),
-					zap.Bool("can_connect_to_business", canConnectBusiness),
+					zap.Bool("can_connect_to_business", *self.CanConnectToBusiness),
 				)
 			}
 		}
 	}
 	return b.GetMe()
+}
+
+// selfProfile converts the bot's own MTProto user into the getMe profile.
+func selfProfile(u *tg.User) *converter.User {
+	canConnectBusiness := u.GetBotBusiness() || os.Getenv("TELEGO_FORCE_BUSINESS_MODE") == "true"
+	return &converter.User{
+		ID:                         u.ID,
+		IsBot:                      true,
+		FirstName:                  u.FirstName,
+		LastName:                   u.LastName,
+		Username:                   u.Username,
+		CanJoinGroups:              !u.GetBotNochats(),
+		CanReadAllGroupMessages:    u.GetBotChatHistory(),
+		SupportsInlineQueries:      u.GetBotInlineGeo() || u.BotInlinePlaceholder != "",
+		SupportsGuestQueries:       u.GetBotGuestchat(),
+		CanConnectToBusiness:       converter.BoolPtr(canConnectBusiness),
+		HasMainWebApp:              u.GetBotHasMainApp() || u.GetBotAttachMenu(),
+		HasTopicsEnabled:           u.GetBotForumView(),
+		AllowsUsersToCreateTopics:  u.GetBotForumCanManageTopics(),
+		CanManageBots:              converter.BoolPtr(u.GetBotCanManageBots()),
+		SupportsJoinRequestQueries: u.GetBotGuard(),
+	}
+}
+
+// storeSelf makes u the bot's current profile, served by getMe for the next selfProfileTTL,
+// and caches it in Redis.
+func (b *BotInstance) storeSelf(u *tg.User) *converter.User {
+	self := selfProfile(u)
+	b.mu.Lock()
+	b.botID = u.ID
+	b.self = self
+	b.lastSelfRefresh = time.Now()
+	b.converter.SetSelfUserID(u.ID)
+	b.mu.Unlock()
+
+	if b.redisStore != nil {
+		if data, err := json.Marshal(self); err == nil {
+			_ = b.redisStore.SaveBotProfile(context.Background(), b.token, data)
+		}
+	}
+	return self
 }
 
 // selfProfileTTL bounds how long getMe may serve a cached profile, so BotFather
